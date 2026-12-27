@@ -1,6 +1,7 @@
 mod integration;
 mod ode;
 mod gauss;
+mod nonlinear;
 
 use eframe::egui;
 use crate::gauss::{backward_pass, forward_pass, forward_pass_classic, gauss_jordan};
@@ -11,6 +12,7 @@ enum TaskType {
     Integration,
     DiffEq,
     LinearSystem,
+    Nonlinear
 }
 
 impl TaskType {
@@ -18,7 +20,8 @@ impl TaskType {
         match self {
             TaskType::Integration => "Численное интегрирование",
             TaskType::DiffEq => "Дифференциальные уравнения",
-            TaskType::LinearSystem => "Системы линейных уравнений"
+            TaskType::LinearSystem => "Системы линейных уравнений",
+            TaskType::Nonlinear => "Нелинейные уравнения",
         }
     }
 }
@@ -146,6 +149,61 @@ impl GaussMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum NonlinearMethod {
+    #[default]
+    Newton,
+    Dichotomy,
+    Chord
+}
+
+impl NonlinearMethod {
+    fn label(self) -> &'static str {
+        match self {
+            NonlinearMethod::Newton => "Ньютон",
+            NonlinearMethod::Dichotomy => "Дихотомия",
+            NonlinearMethod::Chord => "Хорды"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum NonlinearProblem {
+    #[default]
+    Example1,
+    Example2,
+}
+
+impl NonlinearProblem {
+    fn label(self) -> &'static str {
+        match self {
+            NonlinearProblem::Example1 => "x³ − 12x − 8 = 0",
+            NonlinearProblem::Example2 => "x³ + 4x − 6 = 0",
+        }
+    }
+
+    fn f(self) -> fn(f64) -> f64 {
+        match self {
+            NonlinearProblem::Example1 => nonlinear::f1,
+            NonlinearProblem::Example2 => nonlinear::f2,
+        }
+    }
+
+    fn df(self) -> fn(f64) -> f64 {
+        match self {
+            NonlinearProblem::Example1 => nonlinear::df1,
+            NonlinearProblem::Example2 => nonlinear::df2,
+        }
+    }
+
+    fn defaults(self) -> (&'static str, &'static str) {
+        match self {
+            NonlinearProblem::Example1 => ("-1", "1"),
+            NonlinearProblem::Example2 => ("-0.1", "1.2"),
+        }
+    }
+}
+
 impl Default for MathApp {
     fn default() -> Self {
         Self {
@@ -187,6 +245,15 @@ impl Default for MathApp {
             gauss_triangle: None,
             gauss_x: None,
             gauss_delta: "0".to_string(),
+            // Нелинейные
+            nonlinear_method: NonlinearMethod::default(),
+            nonlinear_problem: NonlinearProblem::default(),
+            nl_a_input: "-1".to_string(),
+            nl_b_input: "1".to_string(),
+            nl_eps_input: "0.000001".to_string(),
+            nl_h_input: "0.1".to_string(),
+            nl_results: Vec::new(),
+            nl_error: "".to_string(),
         }
     }
 }
@@ -225,6 +292,15 @@ struct MathApp {
     gauss_triangle: Option<Vec<Vec<f64>>>,
     gauss_x: Option<Vec<f64>>,
     gauss_delta: String,
+    // Нелинейные
+    nonlinear_method: NonlinearMethod,
+    nonlinear_problem: NonlinearProblem,
+    nl_a_input: String,
+    nl_b_input: String,
+    nl_eps_input: String,
+    nl_h_input: String,
+    nl_results: Vec<(String, nonlinear::RootResult)>,
+    nl_error: String,
 }
 
 
@@ -239,6 +315,8 @@ impl eframe::App for MathApp {
         let old_ode_method = self.ode_method;
         let old_ode_problem = self.ode_problem;
         let old_gauss_method = self.gauss_method;
+        let old_nonlinear_method = self.nonlinear_method;
+        let old_nonlinear_problem = self.nonlinear_problem;
 
 
 
@@ -249,6 +327,7 @@ impl eframe::App for MathApp {
             ui.radio_value(&mut self.task, TaskType::Integration, TaskType::Integration.label());
             ui.radio_value(&mut self.task, TaskType::DiffEq, TaskType::DiffEq.label());
             ui.radio_value(&mut self.task, TaskType::LinearSystem, TaskType::LinearSystem.label());
+            ui.radio_value(&mut self.task, TaskType::Nonlinear, TaskType::Nonlinear.label());
 
             ui.add_space(10.0);
             if self.task == TaskType::Integration {
@@ -281,6 +360,15 @@ impl eframe::App for MathApp {
                 ui.radio_value(&mut self.gauss_method, GaussMethod::Classic, GaussMethod::Classic.label());
                 ui.radio_value(&mut self.gauss_method, GaussMethod::Optimal, GaussMethod::Optimal.label());
                 ui.radio_value(&mut self.gauss_method, GaussMethod::GaussJordan, GaussMethod::GaussJordan.label());
+            } else if self.task == TaskType::Nonlinear {
+                ui.strong("2. Уравнение");
+                ui.radio_value(&mut self.nonlinear_problem, NonlinearProblem::Example1, NonlinearProblem::Example1.label());
+                ui.radio_value(&mut self.nonlinear_problem, NonlinearProblem::Example2, NonlinearProblem::Example2.label());
+                ui.add_space(10.0);
+                ui.strong("3. Метод");
+                ui.radio_value(&mut self.nonlinear_method, NonlinearMethod::Newton, NonlinearMethod::Newton.label());
+                ui.radio_value(&mut self.nonlinear_method, NonlinearMethod::Dichotomy, NonlinearMethod::Dichotomy.label());
+                ui.radio_value(&mut self.nonlinear_method, NonlinearMethod::Chord, NonlinearMethod::Chord.label());
             }
         });
 
@@ -305,11 +393,20 @@ impl eframe::App for MathApp {
             self.clear_gauss_results();
         }
 
+        if self.nonlinear_problem != old_nonlinear_problem || self.nonlinear_method != old_nonlinear_method {
+            let (a, b) = self.nonlinear_problem.defaults();
+            self.nl_a_input = a.to_string();
+            self.nl_b_input = b.to_string();
+            self.nl_results.clear();
+            self.nl_error = "".to_string();
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.task {
                 TaskType::Integration => self.show_integration(ui),
                 TaskType::DiffEq => self.show_ode(ui),
                 TaskType::LinearSystem => self.show_gauss(ui),
+                TaskType::Nonlinear => self.show_nonlinear(ui),
             }
 
         });
@@ -986,6 +1083,102 @@ impl MathApp {
         self.ode_n_input = match self.ode_problem {
             OdeProblem::Example2 => "5".to_string(),
             _ => "10".to_string(),
+        }
+    }
+
+    fn show_nonlinear(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Нелинейные уравнения");
+
+        ui.add_space(10.0);
+
+        ui.label(format!("Текущее уравнение: {:?}", self.nonlinear_problem.label()));
+
+        ui.horizontal(|ui| {
+            ui.label("Границы: a =");
+            ui.add(egui::TextEdit::singleline(&mut self.nl_a_input).desired_width(80.0));
+            ui.label("b =");
+            ui.add(egui::TextEdit::singleline(&mut self.nl_b_input).desired_width(80.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Погрешность eps =");
+            ui.add(egui::TextEdit::singleline(&mut self.nl_eps_input).desired_width(80.0));
+            ui.label(", шаг для отделения корней h =");
+            ui.add(egui::TextEdit::singleline(&mut self.nl_h_input).desired_width(80.0));
+        });
+
+        ui.add_space(10.0);
+        if ui.button("Решить").clicked() {
+            self.nl_results.clear();
+            self.nl_error.clear();
+
+            match (
+                parse_number(&self.nl_a_input),
+                parse_number(&self.nl_b_input),
+                parse_number(&self.nl_eps_input),
+                parse_number(&self.nl_h_input),
+            ) {
+                (Ok(a), Ok(b), Ok(eps), Ok(h)) => {
+                    if a >= b {
+                        self.nl_error = "a должно быть меньше b".to_string();
+                    } else if eps <= 0.0 || h <= 0.0 {
+                        self.nl_error = "eps и h должны быть положительными".to_string();
+                    } else {
+                        self.solve_nonlinear(a, b, eps, h);
+                    }
+                }
+                _ => self.nl_error = "Введите корректные числа".to_string(),
+            }
+        }
+
+        if !self.nl_error.is_empty() {
+            ui.colored_label(egui::Color32::RED, &self.nl_error);
+        }
+
+        if !self.nl_results.is_empty() {
+            egui::Grid::new("nl_grid").striped(true).show(ui, |ui| {
+                ui.strong("Старт / отрезок");
+                ui.strong("Корень");
+                ui.strong("Итераций");
+                ui.end_row();
+
+                for (label, r) in &self.nl_results {
+                    // три ячейки + ui.end_row();
+                    ui.label(label);
+                    if r.converged {
+                        ui.label(format!("{:.6}", r.root));
+                    } else {
+                        ui.colored_label(egui::Color32::RED, "не сошёлся");
+                    }
+                    ui.label(r.iterations.to_string());
+                    ui.end_row();
+                }
+            });
+        }
+    }
+
+    fn solve_nonlinear(&mut self, a: f64, b: f64, eps: f64, h: f64) {
+        let f = self.nonlinear_problem.f();
+        match self.nonlinear_method {
+            NonlinearMethod::Newton => {
+                let df = self.nonlinear_problem.df();
+                self.nl_results.push((format!("старт a = {}", a), nonlinear::newton(f, df, a, eps)));
+                self.nl_results.push((format!("старт b = {}", b), nonlinear::newton(f, df, b, eps)));
+            }
+            NonlinearMethod::Dichotomy | NonlinearMethod::Chord => {
+                let segments = nonlinear::separate_roots(f, a, b, h);
+                if segments.is_empty() {
+                    self.nl_error = "На отрезке не найдено смены знака (попробуйте меньший шаг h)".to_string();
+                    return;
+                }
+                for (l, r) in segments {
+                    let res = if self.nonlinear_method == NonlinearMethod::Dichotomy {
+                        nonlinear::dichotomy(f, l, r, eps)
+                    } else {
+                        nonlinear::chord(f, l, r, eps)
+                    };
+                    self.nl_results.push((format!("[{:.4}; {:.4}]", l, r), res));
+                }
+            }
         }
     }
 }
